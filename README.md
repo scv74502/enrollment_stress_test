@@ -20,7 +20,7 @@
 도메인 기반 패키지 구조를 사용합니다.
 
 ```
-src/main/kotlin/org/example/msstest/
+src/main/kotlin/org/example/enrollmentstresstest/
 ├── common/       # 공통 모듈 (설정, DTO, 예외, 락, 대기열)
 ├── course/       # 강좌 도메인
 ├── enrollment/   # 수강신청 도메인
@@ -82,7 +82,7 @@ cp .env.example .env
 ./gradlew bootRun
 # 또는
 ./gradlew build
-java -jar build/libs/mss_test-0.0.1-SNAPSHOT.jar
+java -jar build/libs/enrollment_stress_test-0.0.1-SNAPSHOT.jar
 ```
 
 ## 초기 데이터 자동 생성

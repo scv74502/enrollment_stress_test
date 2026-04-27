@@ -8,7 +8,7 @@ plugins {
 
 group = "org.example"
 version = "0.0.1-SNAPSHOT"
-description = "mss_test"
+description = "enrollment_stress_test"
 
 java {
     toolchain {

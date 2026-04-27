@@ -1,6 +1,6 @@
 spring:
   application:
-    name: mss-test
+    name: enrollment-stress-test
   profiles:
     active: ${SPRING_PROFILES_ACTIVE:local}
 
