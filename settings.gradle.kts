@@ -1,1 +1,1 @@
-rootProject.name = "mss_test"
+rootProject.name = "enrollment_stress_test"

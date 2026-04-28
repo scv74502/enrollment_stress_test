@@ -84,3 +84,6 @@ docs/lecture-plan
 /.specify
 /mss_specify
 /specs
+
+### omc ###
+.omc/

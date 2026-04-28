@@ -1,159 +1,233 @@
-# agent_assignment
+# Enrollment Stress Test Guide
 
-에이전트 활용하여 수강신청 시스템 API 서버를 개발한 과제 리포지토리이다.
-001-course-registration 브랜치에서는 180분 이내에 핵심 요구사항 및 문서화를 구현했고, 그 이후로 자체적으로 시간이 날 때마다 무엇을 나아지게 할 수 있을지 고민하며 점진적으로 결과물을 개선했다.
+수강신청 API 서버를 로컬에서 실행하고, MySQL/Redis/Prometheus/Grafana/k6 기반으로 성능 테스트를 구성하기 위한 가이드입니다.
 
-## 기술 스택
+## 구성 개요
 
-| 구분 | 기술 | 버전 |
-|------|------|------|
-| Language | Kotlin | 1.9.25 |
-| Runtime | Java | 21 |
-| Framework | Spring Boot | 3.5.10 |
-| Database | MySQL | 8.0 |
-| Cache/Lock | Redis | 7.0 |
-| API Docs | SpringDoc OpenAPI | - |
-| Test Infra Configuration | TestContainers | 1.21.4 |
+성능 테스트 환경은 다음 흐름으로 동작합니다.
 
-## 프로젝트 구조
+1. Spring Boot 애플리케이션이 `local` profile로 실행된다.
+2. 애플리케이션은 MySQL과 Redis에 연결하고, 테스트용 초기 데이터를 생성한다.
+3. Actuator가 `/actuator/prometheus`로 JVM, HTTP, HikariCP 등 메트릭을 노출한다.
+4. Prometheus가 `host.docker.internal:8080/actuator/prometheus`를 주기적으로 수집한다.
+5. Grafana가 Prometheus datasource와 dashboard provisioning을 통해 지표를 시각화한다.
+6. k6는 별도 Docker Compose profile로 실행하며, 결과를 InfluxDB로 전송하도록 설정되어 있다.
 
-도메인 기반 패키지 구조를 사용합니다.
+## 포트 정리
 
-```
-src/main/kotlin/org/example/msstest/
-├── common/       # 공통 모듈 (설정, DTO, 예외, 락, 대기열)
-├── course/       # 강좌 도메인
-├── enrollment/   # 수강신청 도메인
-├── student/      # 학생 도메인
-└── professor/    # 교수 도메인
-```
+| 구분 | 서비스 | 기본 포트 | 설정 위치 | 설명 |
+|------|--------|-----------|-----------|------|
+| API 서버 | Spring Boot | `8080` | Spring Boot 기본값 | API, Swagger, Actuator 엔드포인트 |
+| Database | MySQL | `3306` | `docker-compose.yml`, `MYSQL_PORT` | 애플리케이션 데이터 저장소 |
+| Cache/Lock | Redis | `6379` | `docker-compose.yml`, `REDIS_PORT` | 분산 락, 대기열 처리 |
+| Metrics | Prometheus | `9090` | `docker-compose.yml` | 애플리케이션 메트릭 수집 |
+| Dashboard | Grafana | `3000` | `docker-compose.yml` | Prometheus 메트릭 대시보드 |
+| Load Test | k6 | `6565` | `docker-compose.yml` | k6 실행 컨테이너 포트 |
+| Load Test Result | InfluxDB | `8086` | `docker-compose.yml` | k6 결과 저장소 |
 
-각 도메인은 `controller/`, `service/`, `repository/`, `entity/`, `dto/` 계층으로 구성됩니다.
+주요 URL:
 
-## 동시성 제어
+| 항목 | URL |
+|------|-----|
+| API Base URL | `http://localhost:8080` |
+| Swagger UI | `http://localhost:8080/swagger-ui.html` |
+| Health Check | `http://localhost:8080/actuator/health` |
+| Prometheus Metrics | `http://localhost:8080/actuator/prometheus` |
+| Prometheus UI | `http://localhost:9090` |
+| Grafana UI | `http://localhost:3000` |
 
-수강신청/취소 시 동시 요청에 대한 데이터 정합성을 다층 락 전략으로 보장합니다.
+## 애플리케이션 설정 흐름
 
-### 정합성이 요구되는 API
+### 1. 공통 설정
 
-| API | 엔드포인트 | 주요 위험 |
-|-----|-----------|----------|
-| 수강신청 | `POST /api/v1/enrollments` | 정원 초과, 학점 초과, 중복 신청 |
-| 수강취소 | `DELETE /api/v1/enrollments` | 정원 카운트 불일치 |
+`src/main/resources/application.yml`은 모든 profile에 공통으로 적용된다.
 
-### 적용 기술
+- 애플리케이션 이름: `enrollment-stress-test`
+- 기본 profile: `${SPRING_PROFILES_ACTIVE:local}`
+- Actuator 노출 엔드포인트: `health`, `info`, `metrics`, `prometheus`
+- Prometheus metrics export 활성화
+- JWT 기본값
+- Redis lock wait/lease time
+- 수강신청 정책값
 
-| 계층 | 방식 | 적용 대상 | 역할 |
-|------|------|----------|------|
-| 분산 락 | Redisson (`enrollment:lock:student:{studentId}`) | 수강신청, 수강취소 | 동일 학생의 동시 요청 직렬화 |
-| DB 락 | 비관적 락 (`PESSIMISTIC_WRITE`) | 수강신청, 수강취소 | 강좌 정원 변경 시 동시 접근 차단 |
-| 낙관적 락 | JPA `@Version` | 수강신청, 수강취소 | 동시 업데이트 충돌 최종 감지 |
+기본 profile이 `local`이므로 별도 환경 변수를 주지 않으면 `application-local.yml`이 함께 로딩된다.
 
-### 수강신청 처리 흐름
+### 2. Local profile 설정
 
-1. **사전 검증** (락 밖) — 학생/강좌 존재, 중복 신청 확인
-2. **분산 락 획득** — Redisson 학생별 락 (wait 5s, lease 10s)
-3. **트랜잭션 내 처리** (락 안)
-   - 중복 신청 재확인 (이중 검증)
-   - 비관적 락으로 강좌 조회
-   - 학점 상한 검증 (18학점), 시간표 충돌 검증, 정원 확인
-   - 수강 처리 및 정원 증가
+`src/main/resources/application-local.yml`은 로컬 성능 테스트에 사용하는 기본 설정이다.
 
-## 프로젝트 빌드 방법
+| 항목 | 기본값 |
+|------|--------|
+| MySQL host | `localhost` |
+| MySQL port | `3306` |
+| MySQL database | `enrollment_stress_test` |
+| MySQL user | `enrollmentTest_user` |
+| MySQL password | `enrollmentTest_password` |
+| Redis host | `localhost` |
+| Redis port | `6379` |
+| JPA ddl-auto | `create-drop` |
+| 초기 데이터 생성 | `enabled: true` |
+
+초기 데이터 생성량:
+
+| 데이터 | 수량 |
+|--------|------|
+| 학과 | `12` |
+| 교수 | `100` |
+| 강좌 | `500` |
+| 학생 | `10000` |
+| batch size | `1000` |
+
+### 3. Prod profile 설정
+
+`src/main/resources/application-prod.yml`은 운영형 profile 설정이다.
+
+- MySQL, Redis 연결 정보는 환경 변수로 반드시 주입한다.
+- JPA ddl-auto는 `validate`로 동작한다.
+- SQL 로그는 비활성화되어 있다.
+
+## 환경 변수
+
+로컬에서는 별도 `.env` 파일이 없어도 기본값으로 실행 가능하다. 값을 바꾸고 싶으면 프로젝트 루트에 `.env`를 만들거나 shell 환경 변수로 주입한다.
+
+| 변수 | 기본값 | 사용 위치 |
+|------|--------|-----------|
+| `SPRING_PROFILES_ACTIVE` | `local` | Spring profile |
+| `MYSQL_HOST` | `localhost` | 애플리케이션 datasource |
+| `MYSQL_PORT` | `3306` | 애플리케이션, Docker port |
+| `MYSQL_DATABASE` | `enrollment_stress_test` | 애플리케이션, Docker MySQL |
+| `MYSQL_USER` | `enrollmentTest_user` | 애플리케이션, Docker MySQL |
+| `MYSQL_PASSWORD` | `enrollmentTest_password` | 애플리케이션, Docker MySQL |
+| `MYSQL_ROOT_PASSWORD` | `root` | Docker MySQL |
+| `REDIS_HOST` | `localhost` | 애플리케이션 Redis |
+| `REDIS_PORT` | `6379` | 애플리케이션, Docker port |
+| `JWT_SECRET` | development 기본값 | JWT 서명 키 |
+| `JWT_EXPIRATION_MS` | `3600000` | JWT 만료 시간 |
+| `REDIS_LOCK_WAIT_TIME` | `5` | Redis lock 대기 시간 |
+| `REDIS_LOCK_LEASE_TIME` | `10` | Redis lock lease 시간 |
+| `ENROLLMENT_QUEUE_TTL_HOURS` | `1` | 대기열 TTL |
+
+예시:
 
 ```bash
-./gradlew build
+SPRING_PROFILES_ACTIVE=local
+MYSQL_PORT=3306
+MYSQL_DATABASE=enrollment_stress_test
+MYSQL_USER=enrollmentTest_user
+MYSQL_PASSWORD=enrollmentTest_password
+REDIS_PORT=6379
 ```
 
-## 서버 실행 방법
+## 실행 순서
 
-1. 인프라 실행 (MySQL, Redis)
+### 1. 인프라 실행
+
+MySQL, Redis, Prometheus, Grafana를 실행한다.
+
 ```bash
-docker-compose up -d
+docker compose up -d mysql redis prometheus grafana
 ```
 
-2. 환경 변수 설정
-```bash
-cp .env.example .env
-```
+컨테이너 이름:
 
-3. 애플리케이션 실행
+| 서비스 | 컨테이너 이름 |
+|--------|---------------|
+| MySQL | `enrollment-test-mysql` |
+| Redis | `enrollmentTest-redis` |
+| Prometheus | `stress-test-prometheus` |
+| Grafana | `stress-test-grafana` |
+
+### 2. 애플리케이션 실행
+
 ```bash
 ./gradlew bootRun
-# 또는
-./gradlew build
-java -jar build/libs/mss_test-0.0.1-SNAPSHOT.jar
 ```
 
-## 초기 데이터 자동 생성
+애플리케이션이 실행되면 `application.yml`의 기본 profile 설정에 따라 `local` profile로 구동되고, `application-local.yml`의 datasource/redis/initializer 설정이 적용된다.
 
-`local`, `dev` 프로파일에서 서버 시작 시 테스트용 초기 데이터가 자동 생성됩니다.
+### 3. 메트릭 수집 확인
 
-| 항목 | 수량 |
-|------|------|
-| 학과 | 12개 |
-| 교수 | 100명 |
-| 강좌 | 500개 |
-| 학생 | 10,000명 |
+애플리케이션 실행 후 다음 주소에서 메트릭을 확인한다.
 
-설정은 `application-local.yml`에서 변경 가능합니다:
+```bash
+curl http://localhost:8080/actuator/health
+curl http://localhost:8080/actuator/prometheus
+```
+
+Prometheus target은 `prometheus/prometheus.yml`에 정의되어 있다.
+
 ```yaml
-app:
-  initializer:
-    enabled: true  # false로 변경 시 비활성화
-    professors: 100
-    courses: 500
-    students: 10000
+scrape_configs:
+  - job_name: spring-application
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets:
+          - host.docker.internal:8080
 ```
 
-## API 서버 접속 정보
+Docker 컨테이너 내부에서 host의 Spring Boot 서버를 바라봐야 하므로 target은 `localhost:8080`이 아니라 `host.docker.internal:8080`을 사용한다.
 
-- 기본 포트: `8080`
-- 기본 Base URL: `http://localhost:8080`
-- API Prefix: `/api/v1`
-- Health Check: `GET /health`
-- Swagger UI: `http://localhost:8080/swagger-ui.html`
+### 4. Grafana 확인
 
-### 주요 API 엔드포인트
+Grafana는 `http://localhost:3000`에서 접근한다.
 
-| 메서드 | 경로 | 설명 |
-|--------|------|------|
-| GET | `/api/v1/courses` | 강좌 목록 조회 (커서 페이지네이션, 이수구분/학과 필터) |
-| GET | `/api/v1/courses/available` | 수강 가능 강좌 조회 |
-| GET | `/api/v1/courses/{courseId}` | 강좌 상세 조회 |
-| GET | `/api/v1/courses?professorId=` | 교수별 강좌 조회 |
-| GET | `/api/v1/students` | 학생 목록 조회 |
-| GET | `/api/v1/professors` | 교수 목록 조회 |
-| GET | `/api/v1/timetable/{studentId}` | 학생 시간표 조회 |
-| POST | `/api/v1/enrollments` | 수강신청 |
-| DELETE | `/api/v1/enrollments` | 수강취소 |
+- anonymous access가 활성화되어 있다.
+- 기본 datasource는 `Prometheus`이다.
+- dashboard provisioning 경로는 `/etc/grafana/dashboards`이다.
+- 로컬 파일 기준 dashboard 위치는 `grafana/dashboards/`이다.
 
-### 예시
-```bash
-# 강좌 목록 조회
-curl http://localhost:8080/api/v1/courses
+## k6 성능 테스트
 
-# 커서 기반 페이지네이션 + 이수구분 필터
-curl "http://localhost:8080/api/v1/courses?courseType=MAJOR_REQUIRED&size=10"
+k6와 InfluxDB는 기본 실행 대상이 아니라 `k6` Docker Compose profile에 묶여 있다.
+
+테스트 스크립트 위치:
+
+```text
+.k6/test.js
 ```
 
-## 테스트 실행
+Compose 설정은 이 파일을 k6 컨테이너의 `/scripts/test.js`로 마운트하고 다음 명령을 실행한다.
 
 ```bash
-# 전체 테스트
-./gradlew test
-
-# 단위 테스트만
-./gradlew test --tests "*Test"
-
-# 통합 테스트만
-./gradlew test --tests "*IntegrationTest"
+k6 run /scripts/test.js
 ```
 
-> 통합 테스트는 TestContainers를 사용하므로 Docker가 실행 중이어야 합니다.
+k6 실행:
 
-## 참고
+```bash
+docker compose --profile k6 up k6
+```
 
-- 기본 프로파일은 `local`이며 `.env`의 `SPRING_PROFILES_ACTIVE`로 변경할 수 있습니다.
-- 데이터베이스/레디스 연결 정보는 `.env`를 사용합니다.
-- 상세 설계 문서는 `docs/` 디렉토리를 참고하세요.
+k6 결과 출력 설정:
+
+```text
+K6_OUT=influxdb=http://influxdb:8086/k6
+```
+
+InfluxDB는 `k6` database를 사용하며, Compose profile 실행 시 k6와 함께 실행된다.
+
+## 종료 및 초기화
+
+컨테이너 중지:
+
+```bash
+docker compose down
+```
+
+볼륨까지 삭제해서 MySQL, Redis, Prometheus, Grafana 데이터를 초기화:
+
+```bash
+docker compose down -v
+```
+
+## 점검 체크리스트
+
+성능 테스트 전 확인할 항목:
+
+- Docker가 실행 중인지 확인한다.
+- `docker compose up -d mysql redis prometheus grafana`가 성공했는지 확인한다.
+- Spring Boot 애플리케이션이 `8080` 포트에서 실행 중인지 확인한다.
+- `http://localhost:8080/actuator/prometheus`가 응답하는지 확인한다.
+- Prometheus Targets 화면에서 `spring-application`이 `UP` 상태인지 확인한다.
+- Grafana에서 Prometheus datasource와 dashboard가 로딩되는지 확인한다.
+- k6 실행 전 `.k6/test.js`에 실제 부하 테스트 시나리오가 작성되어 있는지 확인한다.
